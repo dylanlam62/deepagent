@@ -1,0 +1,8 @@
+deepagents
+fastapi[standard]
+langchain-openai
+python-docx
+openpyxl
+pydantic-settings
+redis
+uvicorn[standard]
