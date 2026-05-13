@@ -34,7 +34,15 @@ export interface AgentStreamPayload {
   tool_result_summary?: string | null;
   citations?: Array<{ title: string; system: string; reference: string }> | null;
   hitl_prompt?: string | null;
-  hitl_fields?: Array<{ field_id: string; label: string; hint?: string | null; required?: boolean }> | null;
+  hitl_fields?: Array<{
+    field_id: string;
+    label: string;
+    hint?: string | null;
+    placeholder?: string | null;
+    required?: boolean;
+    suggested_value?: string | null;
+    suggestion_sources?: Array<{ title: string; system: string; reference: string }>;
+  }> | null;
   error_code?: string | null;
   error_message?: string | null;
   /** Present when envelope.type === "chat_complete" */

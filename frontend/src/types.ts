@@ -2,6 +2,8 @@ export type StepStatus = "pending" | "running" | "completed" | "needs_review" | 
 
 export type OutputFormat = "markdown" | "html" | "docx";
 
+export type WorkflowKind = "form8" | "excel" | "erp" | "reporting" | "general";
+
 export interface ChatBubble {
   role: "user" | "assistant";
   content: string;
@@ -11,7 +13,12 @@ export interface HitlInputField {
   field_id: string;
   label: string;
   hint?: string | null;
+  /** Short empty-state watermark; longer guidance stays in `hint`. */
+  placeholder?: string | null;
   required?: boolean;
+  /** Server-provided draft; not submitted until the user applies or types their own answer. */
+  suggested_value?: string | null;
+  suggestion_sources?: SourceRef[];
 }
 
 export interface OutputArtifact {
@@ -44,6 +51,8 @@ export interface ChatResponse {
   pending_hitl?: boolean;
   hitl_prompt?: string | null;
   hitl_fields?: HitlInputField[];
+  /** Explains that checklist suggestions are research aids only. */
+  hitl_suggestions_disclaimer?: string | null;
   output_artifact?: OutputArtifact | null;
 }
 
@@ -52,6 +61,32 @@ export interface LlmConfig {
   apiKey: string;
   baseUrl: string;
   enableLiveAgent: boolean;
+}
+
+export type PipelineStageRole = "route" | "agent_loop" | "human_gate" | "draft";
+
+export interface WorkspacePipelineStage {
+  id: string;
+  label: string;
+  role: PipelineStageRole;
+}
+
+export interface WorkspaceSettings {
+  pipeline_stages: WorkspacePipelineStage[];
+  /** Empty means all finance tools are allowed. */
+  enabled_tool_ids: string[];
+  skill_instructions: string;
+  human_checkpoint: {
+    summary: string;
+    reviewer_focus: string;
+  };
+  /** When non-empty, replaces default Form 8 checklist (field_id must match payload keys). */
+  custom_hitl_fields: HitlInputField[];
+}
+
+/** Mirrors backend ``WorkspaceProfilesBundle`` — one settings record per finance lane. */
+export interface WorkspaceProfilesBundle {
+  profiles: Record<WorkflowKind, WorkspaceSettings>;
 }
 
 export interface FlowDefinition {

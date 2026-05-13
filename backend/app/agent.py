@@ -2,7 +2,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from uuid import uuid4
 
 from app.config import Settings
@@ -17,6 +17,12 @@ from app.schemas import (
     SourceRef,
 )
 from app.artifacts import base64_payload, build_form8_docx_bytes, build_form8_html_document
+from app.form8_llm import (
+    compose_form8_hitl_coaching,
+    compose_form8_narrative_markdown,
+    extract_research_digest_from_draft_tool_json,
+)
+from app.form8_research import FORM8_HITL_SUGGESTIONS_DISCLAIMER, enrich_form8_hitl_fields
 from app.stream_events import AgentStreamEnvelope, AgentStreamEvent, AgentStreamPayload
 from app.tools import (
     analyze_excel_workbook,
@@ -24,7 +30,94 @@ from app.tools import (
     draft_form8_business_case,
     lookup_erp_record,
     search_finance_policy,
+    search_market_signals,
 )
+
+
+_FORM8_REQUIRED_INPUT_IDS: tuple[str, ...] = (
+    "project_name",
+    "sponsor_dept",
+    "cost_center",
+    "expected_benefits",
+    "cost_estimate",
+)
+
+_FORM8_REQUIRED_MIN_LEN: dict[str, int] = {
+    "project_name": 3,
+    "sponsor_dept": 4,
+    "cost_center": 2,
+    "expected_benefits": 12,
+    "cost_estimate": 3,
+}
+
+_FORM8_PLACEHOLDER_PHRASES: frozenset[str] = frozenset(
+    {
+        "tbd",
+        "to be determined",
+        "to be decided",
+        "to be confirmed",
+        "tbc",
+        "n/a",
+        "na",
+        "none",
+        "nil",
+        "unknown",
+        "pending",
+        "?",
+        "??",
+        "???",
+        "--",
+        "-",
+        ".",
+        "todo",
+        "fixme",
+        "placeholder",
+        "unsure",
+        "unclear",
+        "not sure",
+        "dont know",
+        "don't know",
+        "ditto",
+        "same",
+        "see above",
+        "as above",
+        "n/a.",
+        "tbd.",
+    }
+)
+
+_FORM8_PLACEHOLDER_SKELETONS: frozenset[str] = frozenset(
+    {
+        "na",
+        "tbd",
+        "tbc",
+        "nil",
+        "none",
+        "pending",
+        "unknown",
+        "todo",
+        "fixme",
+        "unsure",
+        "unclear",
+        "placeholder",
+        "ditto",
+    }
+)
+
+_COST_SIGNAL_RE = re.compile(
+    r"\d|[\$€£¥]|HKD|USD|EUR|GBP|\bCNY\b|million|billion|thousand|\bmm\b|\bk\b|\bm\b",
+    re.IGNORECASE,
+)
+
+_FINANCE_TOOL_REGISTRY: dict[str, Callable[..., str]] = {
+    "search_finance_policy": search_finance_policy,
+    "search_market_signals": search_market_signals,
+    "lookup_erp_record": lookup_erp_record,
+    "draft_form8_business_case": draft_form8_business_case,
+    "analyze_excel_workbook": analyze_excel_workbook,
+    "create_visualization_spec": create_visualization_spec,
+}
+_FINANCE_TOOL_IDS: tuple[str, ...] = tuple(_FINANCE_TOOL_REGISTRY.keys())
 
 
 SYSTEM_PROMPT = """
@@ -34,10 +127,17 @@ Operate as a controlled copilot:
 - Explain work in visible steps.
 - Use approved finance tools before answering factual questions.
 - Cite policy, ERP, Excel, or document sources when available.
+- Use search_market_signals only for illustrative external benchmarks; finance owners must validate numbers.
 - Draft outputs for human review; never claim to submit, approve, post, or pay.
 - Ask for missing business inputs instead of inventing them; for Form 8 / business cases, insist on sponsor, funding, benefits, cost, timeline before drafting.
 - Maintain multi-turn context: respond in the conversation thread, acknowledge prior user answers, and ask follow-up questions when information is incomplete.
 - Treat Form 8, business cases, ERP lookups, Excel digitalisation, and visualization as governed finance workflows.
+
+Form 8 / business-case specifics:
+- When structured checklist inputs appear in the user message, treat them as authoritative facts—quote sponsor, cost centre, figures, and timelines faithfully.
+- Prefer calling draft_form8_business_case with those inputs (JSON keys matching the checklist), search_finance_policy, and search_market_signals before writing prose.
+- Produce a cohesive markdown memo (executive summary, financial justification, risks/controls, milestones, approvals path) weaving tool outputs with checklist facts.
+- Surface residual gaps politely when optional fields are thin (e.g. capex vs opex unset), without overriding Finance gates already enforced server-side.
 """
 
 
@@ -56,6 +156,25 @@ class FinanceDeepAgent:
             except Exception:
                 self._agent = None
 
+    def _append_form8_structure_for_llm(self, request: ChatRequest, user_text: str) -> str:
+        fi = request.form8_inputs
+        if (
+            fi is None
+            or not self._is_form8_case(request)
+            or not self._form8_inputs_ready(fi, request)
+        ):
+            return user_text
+        lines = [
+            "Structured Form 8 checklist inputs (use these facts; do not invent sponsor, "
+            "cost centre, benefits, figures, or approvals):",
+        ]
+        for key, val in fi.model_dump(exclude_none=True).items():
+            if isinstance(val, str) and val.strip():
+                label = key.replace("_", " ").title()
+                lines.append(f"- **{label}:** {val.strip()}")
+        lines.extend(["", "User message:", user_text])
+        return "\n".join(lines)
+
     def _langchain_messages(self, request: ChatRequest) -> list[dict[str, str]]:
         msgs: list[dict[str, str]] = []
         for turn in request.conversation_history:
@@ -64,7 +183,7 @@ class FinanceDeepAgent:
                 msgs.append({"role": turn.role, "content": turn.content})
         cur = request.message.strip()
         if cur:
-            msgs.append({"role": "user", "content": cur})
+            msgs.append({"role": "user", "content": self._append_form8_structure_for_llm(request, cur)})
         return msgs
 
     def _is_form8_case(self, request: ChatRequest) -> bool:
@@ -130,8 +249,14 @@ class FinanceDeepAgent:
                 if len(value) > 1 and field_id in allowed:
                     collected[field_id] = value
 
+        for field_id, parsed_val in self._parse_form8_label_blocks(text).items():
+            if field_id in allowed and parsed_val.strip():
+                prev = collected.get(field_id, "").strip()
+                if field_id not in collected or not prev:
+                    collected[field_id] = parsed_val.strip()
+
         fuzzy = [
-            ("project_name", r"(?i)(?:project|initiative).*?(?:name)?\s+[:\.]+\s*(.+)"),
+            ("project_name", r"(?i)(?:project|initiative).*?(?:name)?\s*[:\.]+\s*(.+)"),
             ("sponsor_dept", r"(?i)(?:sponsor|requestor).*?[:\.]+\s*(.+)"),
             ("cost_center", r"(?i)(?:cost\s*(?:center|centre)|\bbu\b|funding).*[:\.]+\s*(.+)"),
             ("expected_benefits", r"(?i)benefits?.*?[:\.]+\s*(.+)"),
@@ -142,9 +267,100 @@ class FinanceDeepAgent:
                 continue
             m = re.search(rx, blob_text)
             if m and fid in allowed:
-                collected[fid] = m.group(1).strip()
+                captured = (m.group(1) or "").strip()
+                if len(captured) > 1:
+                    collected[fid] = captured
 
         return collected
+
+    def _parse_form8_label_blocks(self, text: str) -> dict[str, str]:
+        """Extract fields from templates that put headings on one line and values on following lines."""
+
+        patterns: list[tuple[re.Pattern[str], str]] = [
+            (re.compile(r"(?i)^\s*project\s*/\s*initiative\s*name\s*:\s*(.*)$"), "project_name"),
+            (re.compile(r"(?i)^\s*project\s*(?:initiative\s+)?name\s*:\s*(.*)$"), "project_name"),
+            (re.compile(r"(?i)^\s*initiative\s*name\s*:\s*(.*)$"), "project_name"),
+            (re.compile(r"(?i)^\s*sponsor\s+department\s*/\s*budget\s+owner\s*:\s*(.*)$"), "sponsor_dept"),
+            (re.compile(r"(?i)^\s*(?:requestor|sponsor)\s*[:\.#\)]\s*(.*)$"), "sponsor_dept"),
+            (re.compile(r"(?i)^\s*cost\s*cent(?:er|re)\s+or\s+funding\s+source\s*:\s*(.*)$"), "cost_center"),
+            (re.compile(r"(?i)^\s*cost\s*cent(?:er|re)\s*[:\.#\)]\s*(.*)$"), "cost_center"),
+            (re.compile(r"(?i)^\s*(?:bu|business\s+unit|funding\s+source)\s*[:\.#\)]\s*(.*)$"), "cost_center"),
+            (re.compile(r"(?i)^\s*capex\s+vs\s+opex(?:\s*\([^)]*\))?\s*:\s*(.*)$"), "capex_or_opex"),
+            (re.compile(r"(?i)^\s*expected\s+benefits\s+or\s+outcomes\s*:\s*(.*)$"), "expected_benefits"),
+            (
+                re.compile(r"(?i)^\s*(?:benefits?|expected\s+benefits|outcomes?)\s*[:\.#\)]\s*(.*)$"),
+                "expected_benefits",
+            ),
+            (
+                re.compile(r"(?i)^\s*estimated\s+cost\s+or\s+range(?:\s*\([^)]*\))?\s*:\s*(.*)$"),
+                "cost_estimate",
+            ),
+            (
+                re.compile(
+                    r"(?i)^\s*(?:cost\s*estimate|estimated\s*cost|budget|investment(?:\s+range)?)\s*"
+                    r"[:\.#\)]\s*(.*)$"
+                ),
+                "cost_estimate",
+            ),
+            (re.compile(r"(?i)^\s*target\s+milestones\s*/\s*approval\s+timing\s*:\s*(.*)$"), "timeline"),
+            (re.compile(r"(?i)^\s*(?:timeline|milestones?)\s*[:\.#\)]\s*(.*)$"), "timeline"),
+            (
+                re.compile(r"(?i)^\s*risks?,\s*controls?,\s*or\s+key\s+dependencies\s*:\s*(.*)$"),
+                "risks_and_controls",
+            ),
+            (
+                re.compile(r"(?i)^\s*(?:risk|controls?|dependencies?)\s*[:\.#\)]\s*(.*)$"),
+                "risks_and_controls",
+            ),
+            (re.compile(r"(?i)^\s*other\s+context\s+for\s+finance\s+review\s*:\s*(.*)$"), "additional_context"),
+        ]
+
+        def line_opens_field(stripped: str) -> bool:
+            return any(pat.match(stripped) for pat, _fid in patterns)
+
+        lines = text.replace("\r", "").split("\n")
+        out: dict[str, str] = {}
+        i = 0
+        n = len(lines)
+        while i < n:
+            stripped = lines[i].strip()
+            if not stripped:
+                i += 1
+                continue
+            matched_fid: str | None = None
+            same_line_value = ""
+            for pat, fid in patterns:
+                if fid in out:
+                    continue
+                m = pat.match(stripped)
+                if not m:
+                    continue
+                matched_fid = fid
+                same_line_value = (m.group(1) or "").strip()
+                break
+            if not matched_fid:
+                i += 1
+                continue
+            if same_line_value:
+                out[matched_fid] = same_line_value
+                i += 1
+                continue
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                st = lines[i].strip()
+                if not st:
+                    buf.append("")
+                    i += 1
+                    continue
+                if line_opens_field(st):
+                    break
+                buf.append(st)
+                i += 1
+            merged = "\n".join(buf).strip()
+            if merged:
+                out[matched_fid] = merged
+        return out
 
     def _effective_form8_inputs(self, request: ChatRequest) -> Form8InputPayload | None:
         blob = self._gather_user_text_for_parsing(request)
@@ -180,10 +396,7 @@ class FinanceDeepAgent:
 
     def invoke(self, request: ChatRequest) -> ChatResponse:
         session_id = request.session_id or str(uuid4())
-        agent = self._agent
-
-        if request.llm_config is not None:
-            agent = self._agent_from_request(request.llm_config)
+        agent = self._resolve_live_agent(request)
 
         effective = self._effective_form8_inputs(request)
         enriched = (
@@ -192,14 +405,16 @@ class FinanceDeepAgent:
             else request
         )
 
+        if self._is_form8_case(request) and not self._form8_inputs_ready(effective, request):
+            hitl = self._form8_hitl_response(session_id, request)
+            return self._apply_output_format(hitl, request.output_format)
+
         if agent is None:
-            if self._is_form8_case(request) and not self._form8_inputs_ready(effective):
-                return self._form8_hitl_response(session_id, request)
             response = self._mock_response(session_id, enriched)
             return self._apply_output_format(response, request.output_format)
 
         try:
-            result = agent.invoke({"messages": self._langchain_messages(request)})
+            result = agent.invoke({"messages": self._langchain_messages(enriched)})
             answer = self._extract_answer(result)
         except Exception as exc:
             fallback = self._live_agent_error_response(session_id, request, exc)
@@ -222,13 +437,18 @@ class FinanceDeepAgent:
         m = raw.lower()
         return "form 8" in m or "business case" in m
 
-    @staticmethod
-    def _form8_hitl_prompt_text() -> str:
-        return (
+    def _form8_hitl_prompt_text_for_request(self, request: ChatRequest) -> str:
+        lines = [
             "Before generating a Form 8 / business-case package, I need structured inputs from Finance. "
             "Please fill the checklist in the UI, **or reply in chat** using clear labels "
-            "(Project / Sponsor / Cost centre / Benefits / Cost estimate)—the same session carries context. "
-        )
+            "(Project / Sponsor / Cost centre / Benefits / Cost estimate)—the same session carries context.",
+        ]
+        ws = request.workspace_settings
+        if ws and ws.human_checkpoint.summary.strip():
+            lines.extend(["", "**Checkpoint summary:**", ws.human_checkpoint.summary.strip()])
+        if ws and ws.human_checkpoint.reviewer_focus.strip():
+            lines.extend(["", "**What reviewers must verify:**", ws.human_checkpoint.reviewer_focus.strip()])
+        return "\n".join(lines)
 
     @classmethod
     def _form8_hitl_spec(cls) -> list[HitlInputField]:
@@ -236,76 +456,219 @@ class FinanceDeepAgent:
             HitlInputField(
                 field_id="project_name",
                 label="Project / initiative name",
-                hint="Short working title for the proposal",
+                hint=(
+                    "Choose a title approvers will recognise in packs and steering decks.\n"
+                    "• Strong: ties to outcome or system (“Accounts payable OCR rollout”, "
+                    "“FY27 GL sunset phase 2”).\n"
+                    "• Weak: generic labels (“Project Nova”) — add scope so Finance can route budget."
+                ),
+                placeholder="e.g. Customer billing automation — phase 1",
                 required=True,
             ),
             HitlInputField(
                 field_id="sponsor_dept",
                 label="Sponsor department / budget owner",
+                hint=(
+                    "Name the executive or department accountable for benefits realisation and spend.\n"
+                    "• Include role + name when known (e.g. “VP Customer Operations — Jordan Lee”).\n"
+                    "• This is who Finance will chase for sign-off and variance explanations."
+                ),
+                placeholder="e.g. VP Customer Operations — Pat Kim",
                 required=True,
             ),
             HitlInputField(
                 field_id="cost_center",
                 label="Cost centre or funding source",
+                hint=(
+                    "The code or programme bucket that will absorb invoices (must exist in COA / FP&A).\n"
+                    "• Examples: “CC-4821 Digital Transformation”, “FIN-7700 Group Systems”.\n"
+                    "• If split-funded, note primary centre and % split in “Other context” below."
+                ),
+                placeholder="e.g. CC-4821 — Digital Transformation",
                 required=True,
             ),
             HitlInputField(
                 field_id="capex_or_opex",
                 label="Capex vs Opex (if applicable)",
-                hint="One line is enough",
+                hint=(
+                    "Drives capitalization rules, approval thresholds, and how subscriptions are booked.\n"
+                    "• Capex: capitalised software, hardware, build-out.\n"
+                    "• Opex: SaaS seats, time-and-materials consulting, training vendors."
+                ),
+                placeholder="e.g. Opex — SaaS subscription + implementation",
                 required=False,
             ),
             HitlInputField(
                 field_id="expected_benefits",
                 label="Expected benefits or outcomes",
+                hint=(
+                    "Quantify wherever possible—Finance models ROI from numbers, not slogans.\n"
+                    "• Mix efficiency (“−25% tier‑1 tickets in 12 months”), risk (“SOX control automation”), "
+                    "and dollars (“~USD 320k labour/year avoided”).\n"
+                    "• Bullets are fine; aim for at least one metric + timeframe per bullet."
+                ),
+                placeholder="e.g. −30% invoice exceptions by Q4; 400 hrs/month freed in AP",
                 required=True,
             ),
             HitlInputField(
                 field_id="cost_estimate",
                 label="Estimated cost or range (with currency)",
+                hint=(
+                    "Give Year‑1 all‑in view; split lines help Procurement and FP&A.\n"
+                    "• Example: “USD 185k Y1 — USD 120k SaaS, USD 45k integration, USD 20k change mgmt”.\n"
+                    "• Use a range if uncertain (“USD 150k–200k”). Avoid “TBD”—ranges are acceptable."
+                ),
+                placeholder="e.g. USD 150k–185k Y1 (software + SI + training)",
                 required=True,
             ),
             HitlInputField(
                 field_id="timeline",
                 label="Target milestones / approval timing",
+                hint=(
+                    "Anchor on approval and go-live dates committees track.\n"
+                    "• Typical: budget approval → vendor award → pilot → production hypercare.\n"
+                    "• Call out hard dependencies (e.g. “after CRM upgrade cutover in Q3”)."
+                ),
+                placeholder="e.g. Budget Jul 2026; pilot Oct 2026; GA Jan 2027",
                 required=False,
             ),
             HitlInputField(
                 field_id="risks_and_controls",
                 label="Risks, controls, or key dependencies",
+                hint=(
+                    "Pair risk → mitigation so Internal Audit sees governance.\n"
+                    "• Think: adoption, data residency, integration breakage, vendor concentration.\n"
+                    "• Note mandatory gates (DPIA, legal review, security architecture sign-off)."
+                ),
+                placeholder="e.g. Low adoption → phased rollout + exec champions",
                 required=False,
             ),
             HitlInputField(
                 field_id="additional_context",
                 label="Other context for Finance review",
+                hint=(
+                    "Strategy alignment, policy exceptions, related programmes, or constraints.\n"
+                    "• Examples: “Supports FY26 digitise ops KPI”, “requires Treasury liquidity feed”, "
+                    "“overlaps with ERP programme wave 2”. Leave blank if nothing material."
+                ),
+                placeholder="e.g. Aligns to FY26 cost‑takeout target; contingent on network upgrade",
                 required=False,
             ),
         ]
 
-    def _form8_inputs_ready(self, payload: Form8InputPayload | None) -> bool:
+    def _effective_form8_hitl_spec(self, request: ChatRequest) -> list[HitlInputField]:
+        ws = request.workspace_settings
+        if ws and ws.custom_hitl_fields:
+            return list(ws.custom_hitl_fields)
+        return self._form8_hitl_spec()
+
+    def _required_form8_field_ids(self, request: ChatRequest) -> tuple[str, ...]:
+        ws = request.workspace_settings
+        if ws and ws.custom_hitl_fields:
+            return tuple(f.field_id for f in ws.custom_hitl_fields if f.required)
+        return _FORM8_REQUIRED_INPUT_IDS
+
+    def _form8_hitl_fields_for_request(self, request: ChatRequest) -> list[HitlInputField]:
+        base = self._effective_form8_hitl_spec(request)
+        effective = self._effective_form8_inputs(request)
+        return enrich_form8_hitl_fields(base, request.message or "", effective)
+
+    def _form8_missing_required_fields(
+        self, payload: Form8InputPayload | None, request: ChatRequest
+    ) -> list[str]:
+        req_ids = self._required_form8_field_ids(request)
         if payload is None:
-            return False
+            return list(req_ids)
         data = payload.model_dump()
-        for fid in (
-            "project_name",
-            "sponsor_dept",
-            "cost_center",
-            "expected_benefits",
-            "cost_estimate",
-        ):
+        missing: list[str] = []
+        for fid in req_ids:
             val = data.get(fid)
-            if not isinstance(val, str) or not val.strip():
-                return False
+            if not isinstance(val, str) or not self._form8_required_scalar_is_substantive(fid, val):
+                missing.append(fid)
+        return missing
+
+    def _form8_scalar_normalized(self, raw: str) -> str:
+        return re.sub(r"\s+", " ", raw.strip().lower())
+
+    def _form8_value_is_placeholder(self, raw: str) -> bool:
+        norm = self._form8_scalar_normalized(raw)
+        if not norm:
+            return True
+        if norm in _FORM8_PLACEHOLDER_PHRASES:
+            return True
+        skeleton = re.sub(r"[^a-z0-9]", "", norm)
+        if skeleton and skeleton in _FORM8_PLACEHOLDER_SKELETONS:
+            return True
+        if re.fullmatch(r"[\W_]+", norm):
+            return True
+        return False
+
+    def _form8_cost_estimate_has_quant_signal(self, raw: str) -> bool:
+        s = raw.strip()
+        if not s:
+            return False
+        if _COST_SIGNAL_RE.search(s):
+            return True
+        return len(s) >= 32
+
+    def _form8_required_scalar_is_substantive(self, field_id: str, raw: str) -> bool:
+        s = raw.strip()
+        if not s:
+            return False
+        if self._form8_value_is_placeholder(s):
+            return False
+        min_len = _FORM8_REQUIRED_MIN_LEN.get(field_id, 3)
+        if len(s) < min_len:
+            return False
+        if field_id == "cost_estimate" and not self._form8_cost_estimate_has_quant_signal(s):
+            return False
         return True
 
+    def _form8_inputs_ready(self, payload: Form8InputPayload | None, request: ChatRequest) -> bool:
+        return not self._form8_missing_required_fields(payload, request)
+
+    def _form8_hitl_partial_summary(self, request: ChatRequest) -> str:
+        effective = self._effective_form8_inputs(request)
+        if effective is None:
+            return ""
+        lines: list[str] = []
+        for k, v in effective.model_dump(exclude_none=True).items():
+            if isinstance(v, str) and v.strip():
+                lines.append(f"- {k.replace('_', ' ').title()}: {v.strip()}")
+        return "\n".join(lines)
+
     def _form8_hitl_response(self, session_id: str, request: ChatRequest) -> ChatResponse:
-        prompt_text = self._form8_hitl_prompt_text()
+        prompt_text = self._form8_hitl_prompt_text_for_request(request)
+        effective = self._effective_form8_inputs(request)
+        missing_ids = self._form8_missing_required_fields(effective, request)
+        label_by_id = {f.field_id: f.label for f in self._effective_form8_hitl_spec(request)}
+        missing_labels = [label_by_id[mid] for mid in missing_ids if mid in label_by_id]
+        extra = ""
+        if missing_labels:
+            extra = (
+                "\n\n**Still needed before drafting:** "
+                + "; ".join(missing_labels)
+                + ". Replace placeholders (such as TBD) with specifics, and ensure cost includes "
+                "numbers or currency. Use the checklist or reply with those labelled sections."
+            )
+        core = (
+            "I paused drafting because Form 8 / business-case workflows need factual inputs from you. "
+            + prompt_text
+            + extra
+        )
+        coaching: str | None = None
+        if self.settings.openai_api_key and missing_labels:
+            coaching = compose_form8_hitl_coaching(
+                missing_field_labels=missing_labels,
+                partial_inputs_summary=self._form8_hitl_partial_summary(request),
+                model=self.settings.deepagent_model,
+                api_key=self.settings.openai_api_key,
+                base_url=self.settings.openai_base_url,
+            )
+        answer = f"{coaching.strip()}\n\n---\n\n{core}" if coaching else core
         return ChatResponse(
             session_id=session_id,
-            answer=(
-                "I paused drafting because Form 8 / business-case workflows need factual inputs from you. "
-                + prompt_text
-            ),
+            answer=answer,
             steps=[
                 AgentStep(
                     title="Human checkpoint: structured Form 8 inputs",
@@ -329,22 +692,44 @@ class FinanceDeepAgent:
             needs_human_review=True,
             pending_hitl=True,
             hitl_prompt=prompt_text,
-            hitl_fields=self._form8_hitl_spec(),
+            hitl_fields=self._form8_hitl_fields_for_request(request),
+            hitl_suggestions_disclaimer=FORM8_HITL_SUGGESTIONS_DISCLAIMER,
         )
 
-    def _compose_form8_demo_answer(self, request: ChatRequest, tool_json: str) -> str:
-        lines: list[str] = [
-            "## Form 8 / business case draft (demo)",
-            "",
-            "Structured inputs you provided (review for accuracy before any approval route):",
-            "",
-        ]
-        if request.form8_inputs:
-            for key, val in request.form8_inputs.model_dump(exclude_none=True).items():
-                if isinstance(val, str) and val.strip():
-                    label = key.replace("_", " ").title()
-                    lines.append(f"- **{label}:** {val.strip()}")
-        lines.extend(["", "### Package outline (governed tool)", ""])
+    def _compose_form8_demo_answer(
+        self,
+        request: ChatRequest,
+        tool_json: str,
+        *,
+        narrative_md: str | None = None,
+    ) -> str:
+        lines: list[str] = []
+        if narrative_md:
+            lines.append(narrative_md.rstrip())
+            lines.extend(["", "---", ""])
+            lines.extend(["### Structured inputs (verbatim)", ""])
+            if request.form8_inputs:
+                for key, val in request.form8_inputs.model_dump(exclude_none=True).items():
+                    if isinstance(val, str) and val.strip():
+                        label = key.replace("_", " ").title()
+                        lines.append(f"- **{label}:** {val.strip()}")
+            else:
+                lines.append("_No structured payload attached._")
+        else:
+            lines.extend(
+                [
+                    "## Form 8 / business case draft (demo)",
+                    "",
+                    "Structured inputs you provided (review for accuracy before any approval route):",
+                    "",
+                ]
+            )
+            if request.form8_inputs:
+                for key, val in request.form8_inputs.model_dump(exclude_none=True).items():
+                    if isinstance(val, str) and val.strip():
+                        label = key.replace("_", " ").title()
+                        lines.append(f"- **{label}:** {val.strip()}")
+        lines.extend(["", "### Package outline (governed scaffold)", ""])
         try:
             parsed = json.loads(tool_json)
             if isinstance(parsed, dict):
@@ -358,8 +743,8 @@ class FinanceDeepAgent:
                     lines.append("")
                     lines.append(
                         "**Still clarify with the business:** "
-                        + ", ".join(str(x) for x in missing[:6])
-                        + ("…" if len(missing) > 6 else "")
+                        + ", ".join(str(x) for x in missing[:8])
+                        + ("…" if len(missing) > 8 else "")
                     )
         except json.JSONDecodeError:
             lines.append(self._truncate_tool_text(tool_json, 800))
@@ -411,9 +796,7 @@ class FinanceDeepAgent:
             },
         )
 
-        agent_runnable = self._agent
-        if request.llm_config is not None:
-            agent_runnable = self._agent_from_request(request.llm_config)
+        agent_runnable = self._resolve_live_agent(request)
 
         if agent_runnable is None:
             yield from self._stream_demo_mode(session_id, request, run_id, counter)
@@ -449,6 +832,52 @@ class FinanceDeepAgent:
             return f"Form 8 / business-case thread — latest user message: {tail}"
         return self._stream_intent_label(request.message)
 
+    def _stream_emit_form8_hitl_sequence(
+        self,
+        session_id: str,
+        request: ChatRequest,
+        run_id: str,
+        counter: list[int],
+    ) -> Iterator[dict]:
+        yield self._stream_emit(
+            counter,
+            run_id,
+            "planner",
+            {
+                "title": "Human-in-the-loop gate",
+                "detail": "Form 8 drafts need structured finance inputs—reply in chat, use the checklist, or both.",
+            },
+        )
+        specs = self._form8_hitl_fields_for_request(request)
+        hp = self._form8_hitl_prompt_text_for_request(request)
+        yield self._stream_emit(
+            counter,
+            run_id,
+            "hitl_request",
+            {
+                "title": "Provide Form 8 case details",
+                "detail": hp[:520],
+                "hitl_prompt": hp,
+                "hitl_fields": [s.model_dump(mode="json") for s in specs],
+            },
+        )
+        hitl_resp = self._form8_hitl_response(session_id, request)
+        yield self._stream_emit(
+            counter,
+            run_id,
+            "chat_complete",
+            {"chat_response": hitl_resp.model_dump(mode="json")},
+        )
+        yield self._stream_emit(
+            counter,
+            run_id,
+            "run_end",
+            {
+                "title": "Waiting on inputs",
+                "detail": "Send another message with your answers (same session).",
+            },
+        )
+
     def _stream_demo_mode(
         self, session_id: str, request: ChatRequest, run_id: str, counter: list[int]
     ) -> Iterator[dict]:
@@ -467,55 +896,31 @@ class FinanceDeepAgent:
             {"title": "Finance intent", "detail": self._stream_intent_label_for_request(request)},
         )
 
-        if self._is_form8_case(request) and not self._form8_inputs_ready(effective):
-            yield self._stream_emit(
-                counter,
-                run_id,
-                "planner",
-                {
-                    "title": "Human-in-the-loop gate",
-                    "detail": "Form 8 drafts need structured finance inputs—reply in chat, use the checklist, or both.",
-                },
-            )
-            specs = self._form8_hitl_spec()
-            hp = self._form8_hitl_prompt_text()
-            yield self._stream_emit(
-                counter,
-                run_id,
-                "hitl_request",
-                {
-                    "title": "Provide Form 8 case details",
-                    "detail": hp[:520],
-                    "hitl_prompt": hp,
-                    "hitl_fields": [s.model_dump(mode="json") for s in specs],
-                },
-            )
-            hitl_resp = self._form8_hitl_response(session_id, request)
-            yield self._stream_emit(
-                counter,
-                run_id,
-                "chat_complete",
-                {"chat_response": hitl_resp.model_dump(mode="json")},
-            )
-            yield self._stream_emit(
-                counter,
-                run_id,
-                "run_end",
-                {"title": "Waiting on inputs", "detail": "Send another message with your answers (same session)."},
-            )
+        if self._is_form8_case(request) and not self._form8_inputs_ready(effective, request):
+            yield from self._stream_emit_form8_hitl_sequence(session_id, request, run_id, counter)
             return
 
+        plan_detail = "Using governed demo tools (live LLM disabled or unavailable)."
+        if (
+            self.settings.openai_api_key
+            and self._is_form8_case(request)
+            and self._form8_inputs_ready(effective, request)
+        ):
+            plan_detail = (
+                "Structured checklist satisfied — enriching with policy/market tools plus chat-model narrative "
+                "(OPENAI_API_KEY)."
+            )
         yield self._stream_emit(
             counter,
             run_id,
             "planner",
             {
                 "title": "Plan",
-                "detail": "Using governed demo tools (live LLM disabled or unavailable).",
+                "detail": plan_detail,
             },
         )
 
-        if self._is_form8_case(request) and self._form8_inputs_ready(effective):
+        if self._is_form8_case(request) and self._form8_inputs_ready(effective, request):
             yield self._stream_emit(
                 counter,
                 run_id,
@@ -611,6 +1016,13 @@ class FinanceDeepAgent:
             )
             rows.append(
                 (
+                    "search_market_signals",
+                    {"query": request.message[:220]},
+                    self._truncate_tool_text(search_market_signals(request.message[:220])),
+                ),
+            )
+            rows.append(
+                (
                     "draft_form8_business_case",
                     {"inputs_preview": preview or {"note": "structured fields attached"}},
                     self._truncate_tool_text(draft_form8_business_case(inputs_json)),
@@ -628,8 +1040,8 @@ class FinanceDeepAgent:
             rows.append(
                 (
                     "create_visualization_spec",
-                    {"dataset_description": msg[:220]},
-                    self._truncate_tool_text(create_visualization_spec(msg[:220])),
+                    {"dataset_description": request.message[:220]},
+                    self._truncate_tool_text(create_visualization_spec(request.message[:220])),
                 ),
             )
             return rows
@@ -645,7 +1057,7 @@ class FinanceDeepAgent:
             )
             return rows
 
-        q = msg[:220] if msg else "finance policy routing"
+        q = request.message[:220] if request.message else "finance policy routing"
         rows.append(
             (
                 "search_finance_policy",
@@ -669,6 +1081,18 @@ class FinanceDeepAgent:
             "intent",
             {"title": "Finance intent", "detail": self._stream_intent_label_for_request(request)},
         )
+
+        gate_effective = self._effective_form8_inputs(request)
+        if self._is_form8_case(request) and not self._form8_inputs_ready(gate_effective, request):
+            yield from self._stream_emit_form8_hitl_sequence(session_id, request, run_id, counter)
+            return
+
+        enriched_live = (
+            request.model_copy(update={"form8_inputs": gate_effective})
+            if gate_effective is not None
+            else request
+        )
+
         n_hist = len(request.conversation_history)
         planner_detail = (
             "LangGraph stream with replayed conversation from this session "
@@ -686,7 +1110,7 @@ class FinanceDeepAgent:
             },
         )
 
-        input_payload = {"messages": self._langchain_messages(request)}
+        input_payload = {"messages": self._langchain_messages(enriched_live)}
         final_state: object | None = None
 
         try:
@@ -824,20 +1248,55 @@ class FinanceDeepAgent:
             digest += "…"
         return digest
 
-    def _agent_from_request(self, llm_config: LlmConfig):
-        if not llm_config.enable_live_agent:
+    def _finance_tools_for_allowlist(self, allowed_tool_names: list[str] | None) -> list[Callable[..., str]]:
+        if not allowed_tool_names:
+            return [_FINANCE_TOOL_REGISTRY[k] for k in _FINANCE_TOOL_IDS]
+        picked = [_FINANCE_TOOL_REGISTRY[n] for n in allowed_tool_names if n in _FINANCE_TOOL_REGISTRY]
+        return picked if picked else [_FINANCE_TOOL_REGISTRY[k] for k in _FINANCE_TOOL_IDS]
+
+    def _resolve_live_agent(self, request: ChatRequest):
+        lc = request.llm_config
+        ws = request.workspace_settings
+
+        if lc is not None and not lc.enable_live_agent:
+            return None
+        if lc is None and not self.settings.enable_live_agent:
             return None
 
-        model = llm_config.model or self.settings.deepagent_model
-        api_key = llm_config.api_key or self.settings.openai_api_key
-        base_url = llm_config.base_url or self.settings.openai_base_url
+        needs_custom = bool(ws and ws.enabled_tool_ids) or bool(
+            ws and ws.skill_instructions and ws.skill_instructions.strip()
+        )
+
+        model = (lc.model if lc else None) or self.settings.deepagent_model
+        api_key = (lc.api_key if lc else None) or self.settings.openai_api_key
+        base_url = (lc.base_url if lc else None) or self.settings.openai_base_url
+
+        if lc is None and self._agent is not None and not needs_custom:
+            return self._agent
+
+        allowed = ws.enabled_tool_ids if ws and ws.enabled_tool_ids else None
+        extra = ws.skill_instructions.strip() if ws and ws.skill_instructions else ""
 
         try:
-            return self._create_agent(model=model, api_key=api_key, base_url=base_url)
+            return self._create_agent(
+                model=model,
+                api_key=api_key,
+                base_url=base_url,
+                allowed_tool_names=allowed,
+                extra_system_instructions=extra,
+            )
         except Exception:
             return None
 
-    def _create_agent(self, model: str, api_key: str | None, base_url: str | None):
+    def _create_agent(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str | None,
+        *,
+        allowed_tool_names: list[str] | None = None,
+        extra_system_instructions: str = "",
+    ):
         from deepagents import create_deep_agent
 
         if api_key:
@@ -845,16 +1304,15 @@ class FinanceDeepAgent:
         if base_url:
             os.environ["OPENAI_BASE_URL"] = base_url
 
+        tools = self._finance_tools_for_allowlist(allowed_tool_names)
+        sys_prompt = SYSTEM_PROMPT
+        if extra_system_instructions.strip():
+            sys_prompt += "\n\n## Workspace skill instructions\n" + extra_system_instructions.strip()
+
         return create_deep_agent(
             model=self._normalize_openai_model(model),
-            tools=[
-                search_finance_policy,
-                lookup_erp_record,
-                draft_form8_business_case,
-                analyze_excel_workbook,
-                create_visualization_spec,
-            ],
-            system_prompt=SYSTEM_PROMPT,
+            tools=tools,
+            system_prompt=sys_prompt,
         )
 
     def _normalize_openai_model(self, model: str) -> str:
@@ -916,7 +1374,17 @@ class FinanceDeepAgent:
                     if isinstance(v, str) and v.strip()
                 }
             tool_raw = draft_form8_business_case(json.dumps(payload))
-            answer = self._compose_form8_demo_answer(request, tool_raw)
+            narrative_md: str | None = None
+            if self.settings.openai_api_key:
+                narrative_md = compose_form8_narrative_markdown(
+                    user_message=request.message,
+                    form8_inputs={str(k): str(v) for k, v in payload.items()},
+                    research_digest=extract_research_digest_from_draft_tool_json(tool_raw),
+                    model=self.settings.deepagent_model,
+                    api_key=self.settings.openai_api_key,
+                    base_url=self.settings.openai_base_url,
+                )
+            answer = self._compose_form8_demo_answer(request, tool_raw, narrative_md=narrative_md)
         elif "excel" in message or "spreadsheet" in message or "visual" in message:
             answer = (
                 "I can digitalise the workbook by profiling sheets, detecting manual inputs and formulas, "

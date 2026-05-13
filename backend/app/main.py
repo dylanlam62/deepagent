@@ -17,6 +17,7 @@ from app.schemas import (
     FlowDefinition,
     RunFlowRequest,
     SaveFlowRequest,
+    WorkspaceProfilesBundle,
 )
 from app.session_store import SessionStore
 
@@ -105,6 +106,12 @@ app.add_middleware(
 )
 
 
+async def _hydrated_chat_request(store: SessionStore, request: ChatRequest) -> ChatRequest:
+    conv = await _hydrate_conversation(store, request)
+    ws = await store.resolve_workspace_settings(conv)
+    return conv.model_copy(update={"workspace_settings": ws})
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "service": settings.app_name}
@@ -112,7 +119,7 @@ async def health() -> dict[str, str]:
 
 @app.post(f"{settings.api_prefix}/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest) -> ChatResponse:
-    req = await _hydrate_conversation(app.state.store, request)
+    req = await _hydrated_chat_request(app.state.store, request)
     response = app.state.agent.invoke(req)
     await app.state.store.append_turn(req, response)
     return response
@@ -120,7 +127,7 @@ async def chat(request: ChatRequest) -> ChatResponse:
 
 @app.post(f"{settings.api_prefix}/chat/stream")
 async def chat_stream(request: ChatRequest, background_tasks: BackgroundTasks) -> StreamingResponse:
-    req = await _hydrate_conversation(app.state.store, request)
+    req = await _hydrated_chat_request(app.state.store, request)
     return _chat_sse_response(req, background_tasks)
 
 
@@ -132,6 +139,16 @@ async def list_flows() -> list[FlowDefinition]:
 @app.post(f"{settings.api_prefix}/flows", response_model=FlowDefinition)
 async def save_flow(request: SaveFlowRequest) -> FlowDefinition:
     return await app.state.store.save_flow(request)
+
+
+@app.get(f"{settings.api_prefix}/settings/workspace/profiles", response_model=WorkspaceProfilesBundle)
+async def read_workspace_profiles() -> WorkspaceProfilesBundle:
+    return await app.state.store.get_workspace_profiles()
+
+
+@app.put(f"{settings.api_prefix}/settings/workspace/profiles", response_model=WorkspaceProfilesBundle)
+async def write_workspace_profiles(body: WorkspaceProfilesBundle) -> WorkspaceProfilesBundle:
+    return await app.state.store.save_workspace_profiles(body)
 
 
 @app.post(f"{settings.api_prefix}/flows/{{flow_id}}/run", response_model=ChatResponse)
@@ -147,8 +164,9 @@ async def run_flow(flow_id: str, run_request: RunFlowRequest | None = Body(defau
         form8_inputs=run_request.form8_inputs if run_request else None,
         output_format=run_request.output_format if run_request else "markdown",
     )
-    response = app.state.agent.invoke(request)
-    await app.state.store.append_turn(request, response)
+    req = await _hydrated_chat_request(app.state.store, request)
+    response = app.state.agent.invoke(req)
+    await app.state.store.append_turn(req, response)
     return response
 
 
@@ -169,7 +187,8 @@ async def run_flow_stream(
         form8_inputs=run_request.form8_inputs if run_request else None,
         output_format=run_request.output_format if run_request else "markdown",
     )
-    return _chat_sse_response(prompt_request, background_tasks)
+    req = await _hydrated_chat_request(app.state.store, prompt_request)
+    return _chat_sse_response(req, background_tasks)
 
 
 @app.post(f"{settings.api_prefix}/excel/profile", response_model=ExcelProfile)

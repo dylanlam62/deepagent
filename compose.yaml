@@ -1,3 +1,6 @@
+# Run with Podman: `podman compose up --build` (same file works with Docker Compose if needed).
+# Build files are named Containerfile (supported by Podman as OCI Dockerfile-compatible inputs).
+
 services:
   redis:
     image: docker.io/library/redis:7-alpine
@@ -21,8 +24,8 @@ services:
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-local}
       REDIS_URL: redis://redis:6379/0
-      CORS_ORIGINS: ${CORS_ORIGINS:-'["http://localhost:5173","http://localhost:8080"]'}
-      ENABLE_LIVE_AGENT: ${ENABLE_LIVE_AGENT:-false}
+      CORS_ORIGINS: ${CORS_ORIGINS:-'["http://localhost:5173","http://localhost:8080","http://127.0.0.1:5173","http://127.0.0.1:8080","http://0.0.0.0:5173","http://0.0.0.0:8080"]'}
+      ENABLE_LIVE_AGENT: ${ENABLE_LIVE_AGENT:-true}
       DEEPAGENT_MODEL: ${DEEPAGENT_MODEL:-openai:gemma-4-31b-n}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.poe.com/v1}

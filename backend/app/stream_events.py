@@ -65,7 +65,7 @@ class AgentStreamPayload(BaseModel):
     hitl_prompt: str | None = Field(default=None, description="What needs approval")
     hitl_fields: list[dict[str, Any]] | None = Field(
         default=None,
-        description='Structured prompts: [{"field_id","label","hint","required"}, ...]',
+        description="Structured prompts incl. optional suggested_value + suggestion_sources",
     )
     error_code: str | None = None
     error_message: str | None = None

@@ -1,7 +1,24 @@
 import type { AgentStreamEvent } from "./streamEventTypes";
-import type { ChatResponse, ExcelProfile, FlowDefinition, LlmConfig, OutputFormat } from "./types";
+import type {
+  ChatResponse,
+  ExcelProfile,
+  FlowDefinition,
+  LlmConfig,
+  OutputFormat,
+  WorkspaceProfilesBundle,
+  WorkflowKind,
+} from "./types";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000/api";
+/** Prefer same-origin `/api` so Docker/nginx can proxy; override with VITE_API_BASE_URL when needed. */
+function resolveApiBaseUrl(): string {
+  const raw = import.meta.env.VITE_API_BASE_URL as string | undefined;
+  if (typeof raw === "string" && raw.trim()) {
+    return raw.trim().replace(/\/+$/, "");
+  }
+  return "/api";
+}
+
+const API_BASE = resolveApiBaseUrl();
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
@@ -42,6 +59,7 @@ function buildChatJson(
   llmConfig: LlmConfig,
   outputFormat: OutputFormat,
   form8Inputs?: Record<string, string>,
+  workflowProfileKey?: WorkflowKind,
 ) {
   const body: Record<string, unknown> = {
     message,
@@ -52,6 +70,7 @@ function buildChatJson(
   };
   const f8 = form8Inputs ? form8InputsToPayload(form8Inputs) : undefined;
   if (f8) body.form8_inputs = f8;
+  if (workflowProfileKey) body.workflow_profile_key = workflowProfileKey;
   return body;
 }
 
@@ -61,6 +80,7 @@ export type StreamChatParams = {
   llmConfig: LlmConfig;
   outputFormat?: OutputFormat;
   form8Inputs?: Record<string, string>;
+  workflowProfileKey?: WorkflowKind;
   signal?: AbortSignal;
 };
 
@@ -122,10 +142,13 @@ export function sendMessage(
   llmConfig: LlmConfig,
   outputFormat: OutputFormat = "markdown",
   form8Inputs?: Record<string, string>,
+  workflowProfileKey?: WorkflowKind,
 ): Promise<ChatResponse> {
   return request<ChatResponse>("/chat", {
     method: "POST",
-    body: JSON.stringify(buildChatJson(message, sessionId, llmConfig, outputFormat, form8Inputs)),
+    body: JSON.stringify(
+      buildChatJson(message, sessionId, llmConfig, outputFormat, form8Inputs, workflowProfileKey),
+    ),
   });
 }
 
@@ -139,6 +162,7 @@ export async function* streamChatEvents(params: StreamChatParams): AsyncGenerato
     llmConfig,
     outputFormat = "markdown",
     form8Inputs,
+    workflowProfileKey,
     signal,
   } = params;
 
@@ -148,7 +172,7 @@ export async function* streamChatEvents(params: StreamChatParams): AsyncGenerato
       "Content-Type": "application/json",
       Accept: "text/event-stream",
     },
-    body: JSON.stringify(buildChatJson(message, sessionId, llmConfig, outputFormat, form8Inputs)),
+    body: JSON.stringify(buildChatJson(message, sessionId, llmConfig, outputFormat, form8Inputs, workflowProfileKey)),
     signal,
   });
 
@@ -191,6 +215,17 @@ export async function* streamFlowEvents(params: StreamFlowParams): AsyncGenerato
   }
 
   yield* iterateAgentSse(response);
+}
+
+export function getWorkspaceProfiles(): Promise<WorkspaceProfilesBundle> {
+  return request<WorkspaceProfilesBundle>("/settings/workspace/profiles");
+}
+
+export function putWorkspaceProfiles(body: WorkspaceProfilesBundle): Promise<WorkspaceProfilesBundle> {
+  return request<WorkspaceProfilesBundle>("/settings/workspace/profiles", {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
 }
 
 export function listFlows(): Promise<FlowDefinition[]> {

@@ -6,7 +6,20 @@ from uuid import uuid4
 import redis.asyncio as redis
 
 from app.config import Settings
-from app.schemas import ChatRequest, ChatResponse, FlowDefinition, SaveFlowRequest
+from app.schemas import (
+    ChatRequest,
+    ChatResponse,
+    FlowDefinition,
+    SaveFlowRequest,
+    WorkspaceProfilesBundle,
+    WorkspaceSettings,
+    WORKSPACE_PROFILE_KEYS,
+    default_workspace_profiles_bundle,
+)
+
+
+WORKSPACE_PROFILES_KEY = "workspace:profiles"
+WORKSPACE_SETTINGS_KEY = "workspace:settings"
 
 
 class SessionStore:
@@ -35,6 +48,7 @@ class SessionStore:
     def _safe_request_dump(self, request: ChatRequest) -> dict[str, Any]:
         request_data = request.model_dump()
         request_data.pop("conversation_history", None)
+        request_data.pop("workspace_settings", None)
         llm_config = request_data.get("llm_config")
         if llm_config and llm_config.get("api_key"):
             llm_config["api_key"] = "<redacted>"
@@ -62,3 +76,42 @@ class SessionStore:
         if raw_flow is None:
             return None
         return FlowDefinition.model_validate_json(raw_flow)
+
+    async def get_workspace_profiles(self) -> WorkspaceProfilesBundle:
+        raw = await self._redis.get(WORKSPACE_PROFILES_KEY)
+        if raw:
+            try:
+                return WorkspaceProfilesBundle.model_validate_json(raw)
+            except Exception:
+                pass
+
+        legacy_raw = await self._redis.get(WORKSPACE_SETTINGS_KEY)
+        if legacy_raw:
+            try:
+                legacy_ws = WorkspaceSettings.model_validate_json(legacy_raw)
+                seeded = WorkspaceProfilesBundle(
+                    profiles={key: legacy_ws.model_copy(deep=True) for key in WORKSPACE_PROFILE_KEYS},
+                )
+                await self._redis.set(WORKSPACE_PROFILES_KEY, seeded.model_dump_json())
+                return seeded
+            except Exception:
+                pass
+
+        fresh = default_workspace_profiles_bundle()
+        await self._redis.set(WORKSPACE_PROFILES_KEY, fresh.model_dump_json())
+        return fresh
+
+    async def save_workspace_profiles(self, body: WorkspaceProfilesBundle) -> WorkspaceProfilesBundle:
+        normalized = WorkspaceProfilesBundle.model_validate(body.model_dump())
+        await self._redis.set(WORKSPACE_PROFILES_KEY, normalized.model_dump_json())
+        return normalized
+
+    async def resolve_workspace_settings(self, request: ChatRequest) -> WorkspaceSettings:
+        from app.workflow_inference import infer_workspace_profile_key
+
+        key = infer_workspace_profile_key(request)
+        bundle = await self.get_workspace_profiles()
+        prof = bundle.profiles.get(key)
+        if prof is None:
+            prof = bundle.profiles.get("general")
+        return prof if prof is not None else WorkspaceSettings()
